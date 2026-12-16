@@ -1,0 +1,12 @@
+/build/
+/local/
+/.vs/
+__pycache__/
+*.addon64
+*.dxbc
+*.dxil
+*.bin
+*.obj
+*.pdb
+*.dll
+*.exe
