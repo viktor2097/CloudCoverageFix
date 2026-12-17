@@ -6,6 +6,7 @@
 #include <atomic>
 #include <new>
 #include <cstdio>
+#include <string_view>
 
 namespace {
 using namespace reshade::api;
@@ -21,6 +22,58 @@ struct Pass {
 };
 Pass sky, shadows;
 ccf::Table patches;
+
+// ReShade can initialize the same loaded add-on again after a device restart.
+SRWLOCK lifecycle_lock = SRWLOCK_INIT;
+struct LifecycleLock {
+    LifecycleLock() { AcquireSRWLockExclusive(&lifecycle_lock); }
+    ~LifecycleLock() { ReleaseSRWLockExclusive(&lifecycle_lock); }
+};
+HMODULE active_addon = nullptr, active_host = nullptr;
+
+bool same_name(std::wstring_view a, std::wstring_view b) noexcept {
+    return a.size() == b.size() &&
+        CompareStringOrdinal(a.data(),static_cast<int>(a.size()),
+                             b.data(),static_cast<int>(b.size()),TRUE) == CSTR_EQUAL;
+}
+
+bool game_host() noexcept {
+    // Identify the main image directly, even if a named module lookup fails.
+    const HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return false;
+    constexpr DWORD capacity = 32768;
+    std::unique_ptr<wchar_t[]> path(new(std::nothrow) wchar_t[capacity]);
+    if (!path) return false;
+    const DWORD n = GetModuleFileNameW(exe,path.get(),capacity);
+    if (!n || n >= capacity) return false;
+    const std::wstring_view full(path.get(),n);
+    const auto slash = full.find_last_of(L"\\/");
+    if (slash == full.npos) return false;
+    const auto name = full.substr(slash+1);
+    if (same_name(name,L"OblivionRemastered-Win64-Shipping.exe") ||
+        same_name(name,L"OblivionRemastered-WinGDK-Shipping.exe")) return true;
+
+    // Renamed Win64 binary: require both the game layout and its package index.
+    // Every shader still has to pass the DXIL and SHA-256 checks in Table::lookup.
+    constexpr std::wstring_view dir = L"\\OblivionRemastered\\Binaries\\Win64";
+    if (slash < dir.size() || !same_name(full.substr(slash-dir.size(),dir.size()),dir))
+        return false;
+    constexpr wchar_t index[] = L"\\Content\\Paks\\OblivionRemastered-Windows.utoc";
+    constexpr std::wstring_view subdir = L"\\Binaries\\Win64";
+    const auto root = slash - subdir.size();
+    if (root + _countof(index) > capacity) return false;
+    std::memcpy(path.get()+root,index,sizeof(index));
+    const auto attrs = GetFileAttributesW(path.get());
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool init_error(HMODULE rs, const char *reason) noexcept {
+    // Logging through the SDK requires successful registration first.
+    const auto log = reinterpret_cast<void(*)(void *,int,const char *)>(
+        GetProcAddress(rs,"ReShadeLogMessage"));
+    if (log) log(nullptr,static_cast<int>(level::error),reason);
+    return false;
+}
 
 // Odd epochs request the correction. Each change applies to both passes.
 // Report each pass separately as the game binds it.
@@ -192,18 +245,39 @@ extern "C" __declspec(dllexport) const char *NAME = "Oblivion Cloud Coverage Fix
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
     "Use Apply cloud fix below to compare clouds and shadows without restarting.";
 extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE rs) {
-    if (!GetModuleHandleW(L"OblivionRemastered-Win64-Shipping.exe")) return false;
-    if (!patches.load(ccf::resource(addon,101))) return false;
-    if (!reshade::register_addon(addon,rs)) return false;
+    if (!addon || !rs) return false;
+    LifecycleLock lock;
+    if (active_addon) return addon == active_addon && rs == active_host;
+    if (!game_host())
+        return init_error(rs,"CloudCoverageFix: could not identify Oblivion Remastered as the running game.");
+    if (!patches.load(ccf::resource(addon,101)))
+        return init_error(rs,"CloudCoverageFix: missing or invalid shader patch table.");
+    // The SDK registers before checking ImGui. Check first so an unsupported
+    // overlay cannot leave a partial registration behind on a failed init.
+    const auto imgui = reinterpret_cast<const void *(*)(uint32_t)>(
+        GetProcAddress(rs,"ReShadeGetImGuiFunctionTable"));
+    if (!imgui || !imgui(IMGUI_VERSION_NUM))
+        return init_error(rs,"CloudCoverageFix: incompatible ReShade ImGui interface.");
+    if (!reshade::register_addon(addon,rs))
+        return init_error(rs,"CloudCoverageFix: ReShade registration failed.");
+    mode.store(1);
+    sky.failed.store(false);
+    shadows.failed.store(false);
+    sky.last_bound.store(0);
+    shadows.last_bound.store(0);
     reshade::register_event<addon_event::init_pipeline>(on_init_pipeline);
     reshade::register_event<addon_event::destroy_pipeline>(on_destroy_pipeline);
     reshade::register_event<addon_event::destroy_device>(on_destroy_device);
     reshade::register_event<addon_event::bind_pipeline>(on_bind);
     reshade::register_overlay(nullptr,settings);
+    active_addon = addon;
+    active_host = rs;
     message(level::info,"Cloud fix enabled. Use Apply cloud fix in the ReShade Add-ons tab for live comparisons.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE rs) {
+    LifecycleLock lock;
+    if (!active_addon || addon != active_addon || rs != active_host) return;
     reshade::unregister_overlay(nullptr,settings);
     reshade::unregister_event<addon_event::bind_pipeline>(on_bind);
     reshade::unregister_event<addon_event::init_pipeline>(on_init_pipeline);
@@ -211,4 +285,5 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE rs) {
     reshade::unregister_event<addon_event::destroy_device>(on_destroy_device);
     retire(nullptr,{});
     reshade::unregister_addon(addon,rs);
+    active_addon = active_host = nullptr;
 }
