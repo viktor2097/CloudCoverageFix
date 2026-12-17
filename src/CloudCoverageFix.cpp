@@ -5,6 +5,7 @@
 #include <reshade.hpp>
 #include <atomic>
 #include <new>
+#include <cstdio>
 
 namespace {
 using namespace reshade::api;
@@ -14,12 +15,12 @@ using reshade::log::message;
 using Count = unsigned long long;
 
 struct Pass {
-    ccf::Replacement patch;
     std::atomic<unsigned> live{0};
     std::atomic<Count> last_bound{0};
     std::atomic<bool> failed{false};
 };
 Pass sky, shadows;
+ccf::Table patches;
 
 // Odd epochs request the correction. Each change applies to both passes.
 // Report each pass separately as the game binds it.
@@ -31,6 +32,8 @@ struct Pair {
     pipeline corrected;
     Pass *pass;
     Pair *next;
+    Count key;
+    std::atomic<Count> seen{0};
 };
 SRWLOCK table_lock = SRWLOCK_INIT;
 Pair *pairs = nullptr;
@@ -56,28 +59,25 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count,
         if ((!compute && s.type != pipeline_subobject_type::pixel_shader) ||
             s.count != 1 || !s.data) continue;
         const auto *shader = static_cast<const shader_desc *>(s.data);
-        auto &pass = compute ? sky : shadows;
-        if (!shader->code || shader->code_size < ccf::word(pass.patch.delta,4) ||
-            shader->code_size > 1024*1024) continue;
-        bool first = false;
-        const auto bin = pass.patch.lookup(
-            ccf::View(static_cast<const char *>(shader->code),shader->code_size),
-            compute ? ccf::Pass::Sky : ccf::Pass::Shadow,first);
-        if (bin.empty()) continue;
+        if (!shader->code || shader->code_size > 1024*1024) continue;
+        ccf::Change change;
+        const ccf::View input(static_cast<const char*>(shader->code),shader->code_size);
+        if (!patches.lookup(input,compute,change)) continue;
+        auto &pass = change.rule.pass==ccf::Pass::Shadow ? shadows : sky;
 
         // Only edit local copies. OFF uses the PSO created by the game itself.
         pipeline_subobject clone[128];
         for (uint32_t k=0; k<count; ++k) clone[k] = parts[k];
         shader_desc corrected = *shader;
-        corrected.code = bin.data();
-        corrected.code_size = bin.size();
+        corrected.code = change.data.get();
+        corrected.code_size = change.size;
         clone[i].data = &corrected;
         pipeline other{};
         if (!dev->create_pipeline(layout,count,clone,&other) || !other.handle) {
             report_failure(pass);
             return;
         }
-        auto *item = new(std::nothrow) Pair{dev,original,other,&pass,nullptr};
+        auto *item = new(std::nothrow) Pair{dev,original,other,&pass,nullptr,change.rule.key};
         if (!item || other.handle == original.handle) {
             dev->destroy_pipeline(other);
             delete item;
@@ -98,10 +98,6 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count,
         if (prev) {
             dev->destroy_pipeline(other);
             delete item;
-        } else if (first) {
-            message(level::info,compute ?
-                "Comparison ready for sky. Both pipelines available." :
-                "Comparison ready for cloud shadows. Both pipelines available.");
         }
         return;
     }
@@ -149,14 +145,20 @@ void on_bind(command_list *cmd,pipeline_stage stages,pipeline original) noexcept
         // An older render thread may finish after a subsequent switch.
         auto epoch = p->pass->last_bound.load();
         while (epoch < selected && !p->pass->last_bound.compare_exchange_weak(epoch,selected)) {}
-        const bool changed = epoch < selected;
-        const bool is_sky = p->pass == &sky;
+        // A sky permutation can change with the lighting or render mode.
+        // Log the first actual use of each variant after every toggle.
+        epoch=p->seen.load();
+        while (epoch < selected && !p->seen.compare_exchange_weak(epoch,selected)) {}
+        const bool changed=epoch<selected;
+        const Count key=p->key;
+        const bool is_sky=p->pass==&sky;
         ReleaseSRWLockShared(&table_lock);
         if (changed) {
-            if (is_sky)
-                message(level::info,(selected & 1) ? "Sky bound: fixed." : "Sky bound: original.");
-            else
-                message(level::info,(selected & 1) ? "Cloud shadows bound: fixed." : "Cloud shadows bound: original.");
+            char line[128];
+            std::snprintf(line,sizeof(line),"%s bound: %s (%016llX).",
+                          is_sky ? "Sky" : "Cloud shadows",
+                          (selected & 1) ? "fixed" : "original",key);
+            message(level::info,line);
         }
         return;
     }
@@ -191,9 +193,7 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION =
     "Use Apply cloud fix below to compare clouds and shadows without restarting.";
 extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE rs) {
     if (!GetModuleHandleW(L"OblivionRemastered-Win64-Shipping.exe")) return false;
-    sky.patch.delta=ccf::resource(addon,101);
-    shadows.patch.delta=ccf::resource(addon,102);
-    if (!ccf::valid_delta(sky.patch.delta) || !ccf::valid_delta(shadows.patch.delta)) return false;
+    if (!patches.load(ccf::resource(addon,101))) return false;
     if (!reshade::register_addon(addon,rs)) return false;
     reshade::register_event<addon_event::init_pipeline>(on_init_pipeline);
     reshade::register_event<addon_event::destroy_pipeline>(on_destroy_pipeline);

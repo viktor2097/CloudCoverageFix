@@ -1,134 +1,188 @@
-// Regenerate the precompiled differences only when a game update changes the shaders.
-// Use an x64 Visual Studio Native Tools prompt at the repo root, Python 3, and DXC
-// from https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611.
-// Put your own original D3D12 captures in local. Choose a new output directory.
-//
-//   if not exist build mkdir build
-//   cl /std:c++17 /EHsc /MT /O2 /Isrc /IC:\deps\dxc\inc /Fo:build\prepare.obj /Fe:build\prepare.exe tools\prepare.cpp
-//   build\prepare.exe C:\deps\dxc\bin\x64\dxcompiler.dll local\sky.dxbc local\shadow.dxbc build\next
-//   python tools\create_delta.py local\sky.dxbc build\next\sky.fixed.bin build\next\sky.delta
-//   python tools\create_delta.py local\shadow.dxbc build\next\shadow.fixed.bin build\next\shadow.delta
-//
-// Review the outputs before replacing the two .delta files in src and rebuilding.
-// Keep captures and compiled shaders local. The player add-on never links DXC.
-#include "guard.hpp"
-#ifndef NOMINMAX
+// Build from an x64 Visual Studio Native Tools prompt with Windows SDK 10.0.26100.0.
+// See rebuild.py for the offline build command.
 #define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
-#endif
+#include "guard.hpp"
 #include <windows.h>
 #include <wrl/client.h>
 #include <dxcapi.h>
-#include <string>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
 #include <vector>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <sstream>
 
-namespace ccf {
-using Bytes=std::vector<unsigned char>;
-inline View view(const Bytes &b) noexcept {
-    return b.empty()? View{} : View(reinterpret_cast<const char*>(b.data()),b.size());
+using Microsoft::WRL::ComPtr;
+using u8 = uint8_t;
+using u32 = uint32_t;
+#define EXPORT extern "C" __declspec(dllexport) u32 __cdecl
+#define REQUIRE(call)                                                                                        \
+    do {                                                                                                     \
+        HRESULT hr = (call);                                                                                 \
+        if (FAILED(hr)) {                                                                                    \
+            fprintf(stderr, "DXC error %08lx at line %d\n", hr, __LINE__);                                   \
+            return 0;                                                                                        \
+        }                                                                                                    \
+    } while (0)
+
+static DxcCreateInstanceProc create;
+
+EXPORT initialize(const wchar_t *path) {
+    auto dll =
+        LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!dll)
+        return 0;
+    create = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(dll, "DxcCreateInstance"));
+    return create != nullptr;
 }
-class Compiler {
-    template<typename T> using Ptr=Microsoft::WRL::ComPtr<T>;
-    Ptr<IDxcUtils> utils;
-    Ptr<IDxcCompiler3> compiler;
-    Ptr<IDxcAssembler> assembler;
-    Ptr<IDxcValidator> validator;
-    static bool ready(IDxcOperationResult *op,IDxcBlob **out) {
-        HRESULT hr=E_FAIL;
-        return op && SUCCEEDED(op->GetStatus(&hr)) && SUCCEEDED(hr) &&
-            SUCCEEDED(op->GetResult(out)) && *out && (*out)->GetBufferSize()>32;
-    }
-public:
-    bool open(DxcCreateInstanceProc make) {
-        return make && SUCCEEDED(make(CLSID_DxcUtils,IID_PPV_ARGS(&utils))) &&
-            SUCCEEDED(make(CLSID_DxcCompiler,IID_PPV_ARGS(&compiler))) &&
-            SUCCEEDED(make(CLSID_DxcAssembler,IID_PPV_ARGS(&assembler))) &&
-            SUCCEEDED(make(CLSID_DxcValidator,IID_PPV_ARGS(&validator)));
-    }
-    bool disassemble(View bin,std::string &ir) const {
-        DxcBuffer in{bin.data(),bin.size(),0};
-        Ptr<IDxcResult> dis;
-        Ptr<IDxcBlob> text;
-        if (FAILED(compiler->Disassemble(&in,IID_PPV_ARGS(&dis))) || !ready(dis.Get(),&text))
-            return false;
-        View data(static_cast<const char*>(text->GetBufferPointer()),text->GetBufferSize());
-        const auto start=data.find("target datalayout");
-        if (start==View::npos || data.size()>5*1024*1024) return false;
-        ir=data.substr(start);
-        ir.erase(std::remove(ir.begin(),ir.end(),'\r'),ir.end());
-        while (!ir.empty() && ir.back()==0) ir.pop_back();
-        return true;
-    }
-    bool assemble(View ir,Bytes &output) const {
-        Ptr<IDxcBlobEncoding> source;
-        Ptr<IDxcOperationResult> assembled,check;
-        Ptr<IDxcBlob> binary,validated;
-        if (ir.empty() || ir.size()>5*1024*1024 ||
-            FAILED(utils->CreateBlob(ir.data(),static_cast<u32>(ir.size()),DXC_CP_UTF8,&source)) ||
-            FAILED(assembler->AssembleToContainer(source.Get(),&assembled)) ||
-            !ready(assembled.Get(),&binary) ||
-            FAILED(validator->Validate(binary.Get(),DxcValidatorFlags_Default,&check)) ||
-            !ready(check.Get(),&validated)) return false;
-        const auto ptr=static_cast<const unsigned char*>(validated->GetBufferPointer());
-        output.assign(ptr,ptr+validated->GetBufferSize());
-        return true;
-    }
-};
 
-enum class Result { NotTarget, UnknownGraph, CompilerError, InvalidOutput, Ready };
-inline Result build_shader(View bin,Pass pass,DxcCreateInstanceProc make,Bytes &out) {
-    Container old;
-    if (!old.read(bin) || !old.matches(pass)) return Result::NotTarget;
-    Compiler compiler;
-    std::string ir;
-    if (!compiler.open(make) || !compiler.disassemble(bin,ir)) return Result::CompilerError;
-    if (ir.find("UniformBufferConstants_RenderVolumetricCloudParameters")==View::npos)
-        return Result::NotTarget;
-    if (!apply_guard(ir,pass)) return Result::UnknownGraph;
-    Bytes updated;
-    if (!compiler.assemble(ir,updated)) return Result::CompilerError;
-    Container fresh;
-    if (!fresh.read(view(updated)) || !fresh.matches(pass) || !old.same_interface(fresh))
-        return Result::InvalidOutput;
-    out.swap(updated);
-    return Result::Ready;
+static bool result(IDxcOperationResult *op, IDxcBlob **out) {
+    HRESULT status = E_FAIL;
+    if (SUCCEEDED(op->GetStatus(&status)) && SUCCEEDED(status))
+        return SUCCEEDED(op->GetResult(out));
+    ComPtr<IDxcBlobEncoding> messages;
+    op->GetErrorBuffer(&messages);
+    if (messages)
+        fwrite(messages->GetBufferPointer(), 1, messages->GetBufferSize(), stderr);
+    return false;
 }
-} // namespace ccf
 
-namespace fs=std::filesystem;
-int wmain(int argc,wchar_t **argv) {
-    if(argc!=5) {
-        std::cerr<<"Usage: prepare.exe path-to-dxcompiler.dll sky.dxbc shadow.dxbc new-folder\n";
-        return 2;
-    }
-    const fs::path dir=argv[4];
-    if(fs::exists(dir)) {std::cerr<<"Please specify a new output directory.\n";return 2;}
-    auto mod=LoadLibraryExW(fs::absolute(argv[1]).c_str(),nullptr,
-                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if(!mod) return 1;
-    auto factory=reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(mod,"DxcCreateInstance"));
-    ccf::Bytes results[2];
-    for(int i=0;i<2;++i){
-        std::ifstream in(fs::path(argv[i+2]),std::ios::binary);
-        if(!in)return 1;
-        std::ostringstream data;data<<in.rdbuf();
-        auto pass=i?ccf::Pass::Shadow:ccf::Pass::Sky;
-        auto r=ccf::build_shader(data.str(),pass,factory,results[i]);
-        if(r!=ccf::Result::Ready){
-            std::cerr<<ccf::name(pass)<<" failed validation. Check the shader and matcher.\n";
-            return 1;
+// Operation 0 disassembles a container, 1 assembles DXIL, 2 validates the stripped container.
+// No shader files are written. The caller supplies the bounded output buffer.
+EXPORT convert(u32 operation, const u8 *src, u32 size, u8 *dst, u32 capacity) {
+    ComPtr<IDxcUtils> utils;
+    ComPtr<IDxcBlobEncoding> input;
+    ComPtr<IDxcBlob> object;
+    REQUIRE(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)));
+    REQUIRE(utils->CreateBlob(src, size, operation == 1 ? DXC_CP_UTF8 : DXC_CP_ACP, &input));
+    if (operation == 0) {
+        ComPtr<IDxcCompiler> compiler;
+        ComPtr<IDxcBlobEncoding> text;
+        REQUIRE(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)));
+        REQUIRE(compiler->Disassemble(input.Get(), &text));
+        object = text;
+    } else {
+        ComPtr<IDxcValidator> validator;
+        ComPtr<IDxcOperationResult> checked;
+        REQUIRE(create(CLSID_DxcValidator, IID_PPV_ARGS(&validator)));
+        if (operation == 1) {
+            ComPtr<IDxcAssembler> assembler;
+            ComPtr<IDxcOperationResult> assembled;
+            REQUIRE(create(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler)));
+            REQUIRE(assembler->AssembleToContainer(input.Get(), &assembled));
+            if (!result(assembled.Get(), &object))
+                return 0;
+        } else {
+            object = input;
         }
+        REQUIRE(validator->Validate(object.Get(), DxcValidatorFlags_Default, &checked));
+        object.Reset();
+        if (!result(checked.Get(), &object))
+            return 0;
     }
-    if(!FreeLibrary(mod) || !fs::create_directories(dir))return 1;
-    for(int i=0;i<2;++i) {
-        std::ofstream out(dir/(i?"shadow.fixed.bin":"sky.fixed.bin"),std::ios::binary);
-        if(!out.write(reinterpret_cast<const char*>(results[i].data()),results[i].size()))return 1;
+    if (object->GetBufferSize() > capacity)
+        return 0;
+    std::memcpy(dst, object->GetBufferPointer(), object->GetBufferSize());
+    return static_cast<u32>(object->GetBufferSize());
+}
+
+struct Map {
+    static constexpr u32 cap = 1 << 18;
+    u32 heads[cap];
+};
+u32 key(const u8 *p, u32 shift = 0) {
+    uint64_t k;
+    std::memcpy(&k, p, 8);
+    return ((u32)(k >> shift) * 2654435761u) >> (32 - 18);
+}
+u32 test(const u8 *a, const u8 *b, u32 n, u32 off) {
+    u32 i = 0;
+    while (i + 8 <= n) {
+        uint64_t h;
+        memcpy(&h, a + i, 8);
+        u32 t;
+        memcpy(&t, b + i, 4);
+        if (u32(h >> off) != t)
+            break;
+        i += 4;
+    }
+    for (; i < n; ++i) {
+        uint16_t u;
+        std::memcpy(&u, a + i, 2);
+        if ((u8)(u >> off) != b[i])
+            break;
+    }
+    return i;
+}
+// Greedy bit-aligned ranges over the original file. Each group is
+// literal length (unsigned LEB128), xor bytes, copy length and source bit index.
+EXPORT splice(const u8 *a, u32 na, const u8 *b, u32 nb, u8 *out, u32 cap) {
+    if (na < 16 || nb < 16 || na > 1024 * 1024 || nb > 1024 * 1024 || cap < nb * 3)
+        return 0;
+    std::unique_ptr<Map> map(new Map{});
+    std::vector<u32> chain(na * 8);
+    auto put = [&](u32 x) {
+        while (x >= 128) {
+            *out++ = (u8)(x | 128);
+            x >>= 7;
+        }
+        *out++ = (u8)x;
+    };
+    for (u32 i = 0; i < na - 8; ++i)
+        for (u32 s = 0; s < 8; ++s) {
+            auto h = key(a + i, s);
+            u32 p = i * 8 + s;
+            chain[p] = map->heads[h];
+            map->heads[h] = p + 1;
+        }
+    u8 *start = out;
+    u32 last = 0;
+    auto lit = [&](u32 until) {
+        put(until - last);
+        for (; last < until; ++last)
+            *out++ = b[last] ^ a[last % na];
+    };
+    put(nb);
+    for (u32 i = 0; i < nb - 8;) {
+        u32 best = 0, at = 0, c = 0;
+        for (u32 p = map->heads[key(b + i)]; p && ++c < 48; p = chain[p - 1]) {
+            const u32 src = (p - 1) / 8;
+            u32 n = test(a + src, b + i, std::min(nb - i, na - src - 1), (p - 1) & 7);
+            if (n > best) {
+                at = p - 1;
+                best = n;
+            }
+            if (n >= 256)
+                break;
+        }
+        if (best < 7) {
+            ++i;
+            continue;
+        }
+        lit(i);
+        put(best);
+        put(at);
+        last = i += best;
+    }
+    if (last < nb)
+        lit(nb);
+    return (u32)(out - start);
+}
+
+
+// Only existing volumetric cloud render programs with the recognized coverage
+// graph pass. The D3D12 program and interface are checked again by the add-on.
+EXPORT identify(const char *text, u32 length, const char *input, u32 bytes, char *out, u32 limit, u32 *kind) {
+    std::string ir(text,length);
+    ccf::Container shader;
+    if(!shader.read({input,bytes}))return 0;
+    for (auto pass : {ccf::Pass::Sky,ccf::Pass::SkyPixel,ccf::Pass::Shadow}) {
+        if (!shader.matches(pass)) continue;
+        if (!ccf::apply_guard(ir,pass) || ir.size()>limit)return 0;
+        *kind=static_cast<u32>(pass);
+        memcpy(out,ir.data(),ir.size());
+        return static_cast<u32>(ir.size());
     }
     return 0;
 }

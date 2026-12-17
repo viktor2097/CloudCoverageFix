@@ -1,4 +1,4 @@
-// Structural matcher for the two-layer cloud material. This code only recognizes
+// Structural matcher for the two volumetric cloud materials. This code only recognizes
 // a specific graph. No game shader bytecode or fixed instruction IDs are included.
 #pragma once
 #include "container.hpp"
@@ -40,7 +40,7 @@ struct Node {
     u32 a=0,b=0;
     bool fast=false;
 };
-inline Node decode(View s,Pass pass) {
+inline Node decode(View s,Pass pass,bool paired) {
     u32 a=0,b=0;
     for (const auto &entry : {std::pair<View,Op>{"fadd ",Op::Add},{"fsub ",Op::Sub},
                               {"fmul ",Op::Mul},{"fdiv ",Op::Div}}) {
@@ -65,10 +65,13 @@ inline Node decode(View s,Pass pass) {
     if (take(s,"call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle ") &&
         reg(s,a) && take(s,", i32 ") && number(s,b) && s==")") return {Op::Load,a,b};
     if (take(s,"call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle ") &&
-        reg(s,a) && s==", %dx.types.ResourceProperties { i32 13, i32 924 })") return {Op::Material,a};
+        reg(s,a) && s==(paired ? ", %dx.types.ResourceProperties { i32 13, i32 924 })" :
+                                 ", %dx.types.ResourceProperties { i32 13, i32 844 })")) return {Op::Material,a};
     if (take(s,"call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 ")) {
         const View expected = pass==Pass::Sky ?
-            "4, i32 4, i32 0, i8 2 }, i32 4, i1 false)" : "2, i32 2, i32 0, i8 2 }, i32 2, i1 false)";
+            "4, i32 4, i32 0, i8 2 }, i32 4, i1 false)" :
+            pass==Pass::SkyPixel ? "3, i32 3, i32 0, i8 2 }, i32 3, i1 false)" :
+            "2, i32 2, i32 0, i8 2 }, i32 2, i1 false)";
         if (s==expected) return {Op::Binding};
     }
     return {};
@@ -82,6 +85,7 @@ struct Definition {
 };
 
 class Graph {
+    bool paired=false;
     std::vector<Definition> defs{1};
     Definition &slot(u32 i) {
         if (i>=defs.size()) defs.resize(i+1);
@@ -132,10 +136,11 @@ public:
             ir.find("%safeWidth")!=View::npos || ir.find("%ratio")!=View::npos) return false;
         const auto fn=(pass==Pass::Sky ? "define void @MainCS() {" : "define void @MainPS() {");
         const auto begin=ir.find(fn);
+        paired=ir.find("%UniformBufferConstants_Material = type { [55 x <4 x float>]")!=View::npos;
         if (begin==View::npos || ir.find("define void @")!=begin ||
             ir.find("define void @",begin+1)!=View::npos ||
             ir.find("UniformBufferConstants_RenderVolumetricCloudParameters = type {")==View::npos ||
-            ir.find("%UniformBufferConstants_Material = type { [55 x <4 x float>]")==View::npos)
+            (!paired && ir.find("%UniformBufferConstants_Material = type { [50 x <4 x float>]")==View::npos))
             return false;
         for (std::size_t off=begin;off<ir.size();) {
             auto end=ir.find('\n',off);
@@ -148,7 +153,7 @@ public:
             if (reg(rhs,id) && take(rhs," = ")) {
                 auto &d=slot(id);
                 if (d.defined) return false;
-                d.node=decode(rhs,pass);
+                d.node=decode(rhs,pass,paired);
                 d.start=static_cast<std::size_t>(line.data()-ir.data());d.len=line.size();
                 d.defined=true;
             } else rhs=line;
@@ -165,7 +170,6 @@ public:
         return false;
     }
     bool rewrite(string &ir,Pass pass) const {
-        const unsigned expected=pass==Pass::Sky?6u:2u;
         std::map<u32,unsigned> pairs;
         std::vector<u32> quotients;
         unsigned products=0;
@@ -185,9 +189,22 @@ public:
             pairs[factor]|=layer;
             quotients.push_back(sat.a);
         }
-        if (products!=expected || quotients.size()!=expected || pairs.size()*2!=expected)
-            return false;
-        for (const auto &pair:pairs) if (pair.second!=3) return false;
+        // A ray can take samples from each of the two layers. The single-layer
+        // material still samples both at its initial step, except for shadows.
+        if (products!=quotients.size()) return false;
+        if (pass==Pass::Shadow) {
+            if (products!=(paired?2u:1u)) return false;
+        } else if (pass==Pass::Sky) {
+            if (paired ? (products<6 || products>12 || (products&1)) :
+                         (products<4 || products>7)) return false;
+        } else if (paired ? (products!=6 && products!=10) :
+                            (products!=4 && products!=6)) return false;
+        unsigned both=0;
+        for (const auto &pair:pairs) {
+            if (pair.second==3) ++both;
+            else if (paired || pair.second!=1) return false;
+        }
+        if (!paired && both!=(pass==Pass::Shadow?0u:1u)) return false;
 
         // Work from the last definition to the first, so recorded offsets remain valid.
         std::sort(quotients.begin(),quotients.end(),[&](u32 a,u32 b){return defs[a].start>defs[b].start;});

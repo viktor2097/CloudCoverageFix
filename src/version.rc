@@ -1,7 +1,7 @@
 #include <windows.h>
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -12,12 +12,12 @@ BEGIN
  BEGIN
   BLOCK "040904B0"
   BEGIN
-   VALUE "FileDescription", "Oblivion Remastered Cloud Coverage Fix (live comparison)\0"
-   VALUE "FileVersion", "1.0.1.0\0"
+   VALUE "FileDescription", "Oblivion Remastered Cloud Coverage Fix\0"
+   VALUE "FileVersion", "1.1.0.0\0"
    VALUE "InternalName", "CloudCoverageFix\0"
    VALUE "OriginalFilename", "CloudCoverageFix.addon64\0"
    VALUE "ProductName", "Oblivion Cloud Coverage Fix\0"
-   VALUE "ProductVersion", "1.0.1.0\0"
+   VALUE "ProductVersion", "1.1.0.0\0"
   END
  END
  BLOCK "VarFileInfo"
@@ -26,5 +26,4 @@ BEGIN
  END
 END
 
-101 RCDATA "sky.delta"
-102 RCDATA "shadow.delta"
+101 RCDATA "clouds.delta"

@@ -9,6 +9,8 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <memory>
+#include <new>
 #include "container.hpp"
 #pragma comment(lib,"bcrypt.lib")
 
@@ -34,59 +36,128 @@ inline View resource(HMODULE lib, WORD id) noexcept {
     const auto *p=h?static_cast<const char*>(LockResource(h)):nullptr;
     return p?View(p,SizeofResource(lib,entry)):View{};
 }
-constexpr size_t header_size=76, block=128, capacity=65536;
-inline bool valid_delta(View delta) noexcept {
-    if (delta.size()<header_size || delta.substr(0,4)!="CCF1") return false;
-    const auto in=word(delta,4), out=word(delta,8);
-    return in>=block && in<=1024*1024 && out>=1024 && out<=capacity &&
-        delta.size()==header_size+out+4*((out+block-1)/block);
+using u8 = unsigned char;
+using u64 = std::uint64_t;
+struct Record {
+    u32 size, offset, bytes;
+    Pass pass;
+    u8 before[32], after[32];
+    u64 key; // Original file identifier for diagnostics only.
+};
+static_assert(sizeof(Record)==88);
+
+template<class T> inline T get(const u8 *p) noexcept {
+    T value;
+    std::memcpy(&value,p,sizeof value);
+    return value;
 }
-// Each block stores a bit offset in the original executable program and a
-// difference mask. A single inserted instruction can shift bit alignment.
-inline bool materialize(View code, View delta, char *out, size_t room) noexcept {
-    if (!out || !valid_delta(delta) || code.size()!=word(delta,4) || room<word(delta,8))
-        return false;
-    size_t pos=header_size;
-    const size_t size=word(delta,8);
-    const auto *src=reinterpret_cast<const unsigned char*>(code.data());
-    for(size_t start=0;start<size;start+=block) {
-        const size_t n=size-start<block?size-start:block;
-        const size_t offset=word(delta,pos);
-        pos+=4;
-        if(offset>code.size()*8 || n*8>code.size()*8-offset) return false;
-        const size_t base=offset/8, shift=offset%8;
-        for(size_t j=0;j<n;++j) {
-            unsigned val=src[base+j] >> shift;
-            if(shift) val|=static_cast<unsigned>(src[base+j+1]) << (8-shift);
-            out[start+j]=static_cast<char>((val^static_cast<unsigned char>(delta[pos+j])) & 255);
+struct Stream {
+    const u8 *p,*end;
+    bool read(u32 &value) noexcept {
+        value=0;
+        for(u32 shift=0;shift<=28;shift+=7) {
+            if(p==end)return false;
+            const u32 c=*p++;
+            if(shift==28 && c>15)return false;
+            value|=(c&127)<<shift;
+            if(c<128)return true;
         }
-        pos+=n;
+        return false;
     }
-    return pos==delta.size() && sha256_matches({out,size},delta.substr(44,32));
-}
+    // A group holds an XOR span followed by an unchanged bit range
+    // from the original shader. DXIL instructions need not be byte aligned.
+    bool decode(const u8 *src,u32 size,u8 *dst,u32 count) noexcept {
+        u32 pos=0;
+        while(pos<count) {
+            u32 run=0,bits=0;
+            if(!read(run) || run>count-pos || size_t(end-p)<run)return false;
+            for(u32 k=0;k<run;++k,++pos)dst[pos]=src[pos%size]^*p++;
+            if(pos==count)break;
+            if(!read(run) || !run || run>count-pos || !read(bits) ||
+                bits>size*8 || run>(size*8-bits)/8)return false;
+            const u32 from=bits/8,shift=bits&7;
+            if(!shift)std::memcpy(dst+pos,src+from,run);
+            else for(u32 k=0;k<run;++k)
+                dst[pos+k]=static_cast<u8>(get<uint16_t>(src+from+k)>>shift);
+            pos+=run;
+        }
+        return pos==count && p==end;
+    }
+};
 
-struct Replacement {
-    SRWLOCK lock=SRWLOCK_INIT;
-    char data[capacity]{};
-    View delta;
-    bool ready=false;
 
-    // payload is immutable after initialization. The first known, verified
-    // output is stored until unload. Every later candidate must still match.
-    View lookup(View input, Pass p, bool &first) noexcept {
-        first=false;
-        if (!valid_delta(delta)) return {};
+struct Change {
+    Record rule{};
+    std::unique_ptr<u8[]> data;
+    u32 size=0;
+};
+class Table {
+    static constexpr u32 limit=1024u*1024u;
+    const u8 *index=nullptr, *edits=nullptr;
+    u32 count=0;
+
+    static View hash(const u8 (&value)[32]) noexcept {
+        return {reinterpret_cast<const char*>(value),32};
+    }
+    const u8 *at(u32 i) const noexcept {
+        return index+i*sizeof(Record);
+    }
+public:
+    bool load(View blob) noexcept {
+        if (blob.size()<16 || blob.substr(0,4)!="CCF2" || word(blob,8)!=sizeof(Record) ||
+            word(blob,12)!=0) return false;
+        const u32 n=word(blob,4);
+        if (!n || n>4096 || blob.size()<16+n*sizeof(Record)) return false;
+        const auto *items=reinterpret_cast<const u8*>(blob.data())+16;
+        const size_t span=blob.size()-16-n*sizeof(Record);
+        size_t used=0;
+        u32 last=0;
+        for (u32 j=0;j<n;++j) {
+            const auto r=get<Record>(items+j*sizeof(Record));
+            if (r.size<28 || r.size<last || r.size>limit || !r.bytes ||
+                r.offset!=used || r.bytes>span-used ||
+                (r.pass!=Pass::Shadow && r.pass!=Pass::Sky && r.pass!=Pass::SkyPixel)) return false;
+            last=r.size;
+            used+=r.bytes;
+        }
+        if (used!=span) return false;
+        index=items;
+        edits=items+n*sizeof(Record);
+        count=n;
+        return true;
+    }
+    // Program length narrows the search. Only an exact SHA-256 match can
+    // select a patch. Separate debug metadata never identifies a shader.
+    bool lookup(View input,bool compute,Change &out) const noexcept {
         Container old;
-        if (!old.read(input) || old.code.size()!=word(delta,4) || !old.matches(p) ||
-            !sha256_matches(old.code,delta.substr(12,32))) return {};
-        const View fixed(data,word(delta,8));
-        Container replacement;
-        AcquireSRWLockExclusive(&lock);
-        const bool ok=(ready || materialize(old.code,delta,data,sizeof(data))) &&
-            replacement.read(fixed) && replacement.matches(p) && old.same_interface(replacement);
-        if(ok && !ready) {ready=true;first=true;}
-        ReleaseSRWLockExclusive(&lock);
-        return ok?fixed:View{};
+        if (!count || input.size()<get<u32>(index) || !old.read(input)) return false;
+        const auto size=old.code.size();
+        u32 low=0,high=count;
+        while (low<high) {
+            const u32 mid=low+(high-low)/2;
+            if (get<u32>(at(mid))<size) low=mid+1; else high=mid;
+        }
+        for (u32 i=low;i<count && get<u32>(at(i))==size;++i) {
+            const auto rec=get<Record>(at(i));
+            if ((rec.pass==Pass::Sky)!=compute || !old.matches(rec.pass) ||
+                !sha256_matches(old.code,hash(rec.before))) continue;
+            const auto *start=edits+rec.offset;
+            Stream stream{start,start+rec.bytes};
+            u32 n=0;
+            if (!stream.read(n) || n<64 || n>limit) return false;
+            std::unique_ptr<u8[]> buffer(new(std::nothrow)u8[n]);
+            if (!buffer || !stream.decode(reinterpret_cast<const u8*>(old.code.data()),
+                                          rec.size,buffer.get(),n)) return false;
+            const View candidate(reinterpret_cast<const char*>(buffer.get()),n);
+            Container replacement;
+            if (!sha256_matches(candidate,hash(rec.after)) || !replacement.read(candidate) ||
+                !replacement.matches(rec.pass) || !old.same_interface(replacement)) return false;
+            out.rule=rec;
+            out.size=n;
+            out.data=std::move(buffer);
+            return true;
+        }
+        return false;
     }
 };
 } // namespace ccf
